@@ -31,7 +31,7 @@ void encode(const uint32_t* a, size_t n, Bytes& out) {
     // без повторного обхода исходных значений при каждой пробной ширине.
     size_t widths[33] = {};
     for (size_t i = 0; i < n; ++i)
-        ++widths[a[i] ? 32 - __builtin_clz(a[i]) : 0];
+        ++widths[a[i] ? 32 - __builtin_clz(a[i]) : 0];  // нулевые биты
     for (unsigned b = 0; b < 32; ++b) {
         size_t c = (n * b + 7) / 8;
         for (unsigned w = b + 1; w <= 32; ++w)

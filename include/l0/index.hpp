@@ -51,7 +51,7 @@ class Builder {
     fs::path root_;
     uint64_t budget_, memory_ = 0, token_count_ = 0;
     uint32_t docs_ = 0, segment_start_ = 0;
-    std::unordered_map<std::string, std::vector<Posting>> terms_;
+    std::unordered_map<std::string, std::vector<Posting>> terms_;  // term - posting_list
     std::ofstream docs_data_, docs_offsets_;
     struct SegmentInfo {
         std::string name;
