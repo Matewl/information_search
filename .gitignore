@@ -4,3 +4,14 @@ indexes/
 fineweb-edu/
 __pycache__/
 *.tmp
+data/
+benchmarks/**/*.run.gz
+benchmarks/**/query-cache/
+.web-cache/
+*json
+*gz
+*parquet
+*csv
+*weights
+benchmarks*
+scripts*

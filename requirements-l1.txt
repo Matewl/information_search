@@ -1,0 +1,3 @@
+# Offline ranking optimization and BEIR-compatible trec_eval metrics (no neural dependencies).
+numpy==2.0.2
+pytrec-eval-terrier==0.5.10

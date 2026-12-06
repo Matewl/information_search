@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Поиск по документам</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header class="topbar"><a class="brand" href="/" aria-label="Главная"><span class="brand-mark">⌕</span> Поиск<span class="brand-tag">L₀ / L₁</span></a><button id="mobile-settings" class="mobile-only mobile-toggle" type="button" aria-expanded="false" aria-controls="settings">Параметры</button><span class="local-status"><i></i> Локальный индекс</span></header>
+<div class="layout">
+<aside id="settings" class="settings" aria-label="Параметры поиска">
+<div class="section-title"><h2>Параметры</h2><button id="reset" class="text-button" type="button">Сбросить</button><button id="close-settings" class="mobile-only text-button" type="button" aria-label="Закрыть параметры">Закрыть</button></div>
+<label class="field">Индекс<select id="index" aria-describedby="index-info"><option>Загрузка индексов…</option></select></label>
+<p id="index-info" class="muted small">Подключаемся к движку</p>
+<label class="field">Режим поиска<select id="mode"><option value="l1">L₁ · текстовое ранжирование</option><option value="bm25">BM25</option><option value="boolean">L₀ · логический поиск</option></select></label>
+<div class="field-row"><label class="field">Результатов<select id="limit"><option>10</option><option selected>20</option><option>50</option><option>100</option></select></label><label class="field text-param">Кандидатов<select id="candidates"><option>100</option><option selected>1000</option><option>5000</option><option>10000</option></select></label></div>
+<div class="text-param"><div class="rule"></div><h3>BM25</h3><div class="field-row"><label class="field">k₁<input id="k1" type="number" value="1.2" min="0.01" max="10" step="0.01"></label><label class="field">b<input id="b" type="number" value="0.75" min="0" max="1" step="0.05"></label></div><p class="small muted">k₁ — насыщение частоты, b — влияние длины документа.</p></div>
+<div id="weight-section"><div class="rule"></div><div class="section-title"><h3>Веса признаков</h3><span class="tag" id="model-tag">NFCorpus</span></div><label class="sr-only" for="preset">Набор весов</label><select id="preset"><option value="trained">Обученная модель</option><option value="equal">Одинаковые веса</option><option value="custom">Свои значения</option></select>
+<div class="weights"><label>BM25<input class="weight" type="number" step="any" min="-100" max="100" aria-label="Вес BM25"></label><label>Покрытие запроса<input class="weight" type="number" step="any" min="-100" max="100" aria-label="Вес покрытия"></label><label>Близость по порядку<input class="weight" type="number" step="any" min="-100" max="100" aria-label="Вес ordered proximity"></label><label>Близость без порядка<input class="weight" type="number" step="any" min="-100" max="100" aria-label="Вес unordered proximity"></label><label>Точная фраза<input class="weight" type="number" step="any" min="-100" max="100" aria-label="Вес phrase match"></label></div></div>
+<label id="count-field" class="check" hidden><input type="checkbox" id="count"> Подсчитать все совпадения</label>
+<div class="rule"></div><label class="check"><input type="checkbox" id="live" checked> Загружать описание с сайта</label><p class="small muted">При наведении, если локального текста нет. Карточка помечает источник описания.</p>
+</aside>
+<main>
+<div class="intro"><p class="eyebrow">ВАШ КОРПУС. ВАШ ЗАПРОС.</p><h1>Найдите нужный документ</h1><p>Текстовый поиск с настройкой ранжирования и быстрым просмотром страниц.</p></div>
+<form id="search-form" class="search-form"><label class="sr-only" for="query">Поисковый запрос</label><span class="search-icon" aria-hidden="true">⌕</span><input id="query" name="query" type="search" placeholder="Например, climate change effects" autocomplete="off" required maxlength="65536"><button id="search-button" type="submit">Найти <span aria-hidden="true">↗</span></button></form>
+<p id="query-help" class="query-help">Введите обычный текст. Для точной фразы используется отдельный признак ранжирования.</p>
+<div id="error" class="error" role="alert" hidden></div>
+<div class="result-toolbar"><div id="status" role="status" aria-live="polite">Готов к поиску</div><span id="mode-badge" class="tag">L₁</span></div>
+<div id="results" aria-busy="false"></div>
+<section id="empty" class="empty"><div class="empty-icon" aria-hidden="true">⌕</div><h2>Начните с вопроса или темы</h2><p>Выберите индекс слева и введите запрос.<br>Наведите на результат, чтобы увидеть карточку документа.</p><div class="examples"><button type="button" data-query="climate change effects">climate change effects <span>↗</span></button><button type="button" data-query="machine learning">machine learning <span>↗</span></button><button type="button" data-query="nutrition and health">nutrition and health <span>↗</span></button></div></section>
+<footer>Поиск выполняется по локальному индексу. Ссылки ведут на оригинальные страницы.</footer>
+</main>
+</div>
+<section id="preview" class="preview" role="dialog" aria-label="Карточка документа" hidden tabindex="-1"><div class="preview-top"><span id="preview-source" class="tag">Предпросмотр</span><button id="preview-close" type="button" aria-label="Закрыть карточку">×</button></div><p id="preview-domain" class="preview-domain"></p><h2 id="preview-title"></h2><p id="preview-text"></p><p id="preview-notice" class="small muted"></p><div class="preview-bottom"><span id="preview-id" class="small muted"></span><a id="preview-document" target="_blank" rel="noopener">Читать текст ↗</a><a id="preview-link" target="_blank" rel="noopener noreferrer">Открыть страницу ↗</a></div></section>
+<script src="/app.js" defer></script>
+</body></html>

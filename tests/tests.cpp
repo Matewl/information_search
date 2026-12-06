@@ -2,6 +2,9 @@
 #include "l0/query.hpp"
 #include "l0/ranking.hpp"
 #include "l0/tokenizer.hpp"
+#include "l1/text_search.hpp"
+#include <cmath>
+#include <set>
 #include <iostream>
 #include <random>
 #include <unistd.h>
@@ -385,11 +388,151 @@ void test_ranking(const fs::path& root) {
     }
     fails([&] { Index old(root / "empty"); }, "old format requires rebuild");
 }
+
+l1::Features naive_features(const std::vector<std::string>& query, const std::vector<std::string>& doc) {
+    l1::Features f{};
+    std::set<std::string> unique(query.begin(), query.end());
+    for (auto& term : unique)
+        if (std::find(doc.begin(), doc.end(), term) != doc.end()) f[1] += 1.0 / unique.size();
+    if (query.size() < 2) return f;
+    for (size_t t = 1; t < query.size(); ++t) {
+        size_t ordered = SIZE_MAX, unordered = SIZE_MAX;
+        for (size_t a = 0; a < doc.size(); ++a)
+            for (size_t b = 0; b < doc.size(); ++b)
+                if (a != b && doc[a] == query[t - 1] && doc[b] == query[t]) {
+                    unordered = std::min(unordered, a < b ? b - a : a - b);
+                    if (a < b) ordered = std::min(ordered, b - a);
+                }
+        if (ordered != SIZE_MAX) f[2] += 1.0 / ordered / (query.size() - 1);
+        if (unordered != SIZE_MAX) f[3] += 1.0 / unordered / (query.size() - 1);
+    }
+    for (size_t start = 0; start + query.size() <= doc.size(); ++start)
+        if (std::equal(query.begin(), query.end(), doc.begin() + start)) f[4] = 1;
+    return f;
+}
+void test_text_search(const fs::path& root) {
+    std::mt19937 rng(9218);
+    std::vector<std::vector<std::string>> docs;
+    std::vector<std::string> vocabulary{"a", "b", "c", "d"};
+    Builder builder(root / "new", 1500);
+    uint64_t token_count = 0;
+    for (uint32_t d = 0; d < 80; ++d) {
+        std::string text;
+        std::vector<std::string> terms;
+        size_t length = rng() % 40;
+        for (size_t i = 0; i < length; ++i) {
+            auto term = vocabulary[rng() % vocabulary.size()];
+            terms.push_back(term);
+            text += term + " ";
+        }
+        docs.push_back(terms);
+        token_count += length;
+        builder.add({std::to_string(d), "", text, "", 0, 0});
+    }
+    builder.finish();
+    Index index(root / "new");
+    check(index.has_lengths() && index.segments.size() > 1, "v3 multi-segment lengths");
+    for (uint32_t d = 0; d < docs.size(); ++d) check(index.length(d) == docs[d].size(), "stored length");
+    for (int round = 0; round < 100; ++round) {
+        std::vector<std::string> query;
+        std::string text;
+        for (size_t i = 0, n = 1 + rng() % 6; i < n; ++i) {
+            auto term = rng() % 9 == 0 ? "missing" : vocabulary[rng() % vocabulary.size()];
+            query.push_back(term);
+            text += term + " ";
+        }
+        l1::Options options;
+        options.candidates = docs.size();
+        options.limit = docs.size();
+        options.weights = {0.7, 1.1, 0.9, 1.2, 2.0};
+        auto result = l1::search(index, text, options);
+        std::vector<l1::Hit> expected;
+        for (uint32_t d = 0; d < docs.size(); ++d) {
+            auto f = naive_features(query, docs[d]);
+            for (const auto& term : std::set<std::string>(query.begin(), query.end())) {
+                size_t df = 0;
+                for (const auto& doc : docs)
+                    df += std::find(doc.begin(), doc.end(), term) != doc.end();
+                double tf = std::count(docs[d].begin(), docs[d].end(), term);
+                if (tf) f[0] += std::log(1 + (docs.size() - df + 0.5) / (df + 0.5)) *
+                    tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * docs[d].size() / (double(token_count) / docs.size())));
+            }
+            if (!f[0]) continue;
+            double score = 0;
+            for (size_t i = 0; i < 5; ++i) score += f[i] * options.weights[i];
+            expected.push_back({d, score, f});
+        }
+        check(result.hits.size() == expected.size(), "L1 OR recall");
+        for (auto& hit : result.hits) {
+            auto it = std::find_if(expected.begin(), expected.end(), [&](auto& e) { return e.doc == hit.doc; });
+            check(it != expected.end(), "L1 expected document");
+            for (size_t i = 0; i < 5; ++i) check(std::abs(hit.features[i] - it->features[i]) < 1e-10, "L1 independent feature oracle");
+            check(std::abs(hit.score - it->score) < 1e-10, "L1 linear score");
+        }
+        for (size_t i = 1; i < result.hits.size(); ++i)
+            check(result.hits[i - 1].score >= result.hits[i].score, "L1 score ordering");
+        options.weights = {1, 0, 0, 0, 0};
+        options.features = false;
+        options.limit = options.candidates = 3;
+        auto top = l1::search(index, text, options);
+        check(top.stats.position_blocks_decoded == 0, "BM25 skips position decoding");
+        std::sort(expected.begin(), expected.end(), [](auto& a, auto& b) {
+            return a.features[0] > b.features[0] || (a.features[0] == b.features[0] && a.doc < b.doc);
+        });
+        for (size_t i = 0; i < top.hits.size(); ++i)
+            check(top.hits[i].doc == expected[i].doc ||
+                  std::abs(top.hits[i].score - expected[i].features[0]) < 1e-10, "global BM25 topK");
+    }
+    l1::Options options;
+    options.candidates = options.limit = docs.size();
+    options.exclude_id = "1";
+    for (auto& hit : l1::search(index, "a b c d", options).hits)
+        check(hit.doc != 1, "exclude self before topK");
+    std::string long_query;
+    for (int i = 0; i < 600; ++i) long_query += "missing ";
+    check(l1::search(index, long_query).hits.empty(), "long BEIR query accepted");
+    check(l1::search(index, "missing").hits.empty(), "OOV empty");
+    check(l1::search(index, "").hits.empty(), "empty text query");
+    options.limit = 0;
+    check(l1::search(index, "a", options).hits.empty(), "zero limit");
+    options.limit = 81;
+    fails([&] { l1::search(index, "a", options); }, "limit exceeds candidates");
+    options.limit = 2;
+    options.b = 1.1;
+    fails([&] { l1::search(index, "a", options); }, "invalid BM25 b");
+    options.b = 0.75;
+    options.weights[0] = std::numeric_limits<double>::quiet_NaN();
+    fails([&] { l1::search(index, "a", options); }, "NaN weight");
+    // Turn the fixture into a real v2 layout; migration does not need original documents.
+    auto manifest_path = root / "new" / "manifest";
+    std::ifstream input(manifest_path);
+    std::string manifest((std::istreambuf_iterator<char>(input)), {});
+    input.close();
+    manifest.replace(0, 9, "L0INDEX 2");
+    { std::ofstream out(manifest_path); out << manifest; }
+    fs::remove(root / "new" / "lengths.bin");
+    Index old(root / "new");
+    fails([&] { l1::search(old, "a"); }, "v2 text search requires migration");
+    rebuild_text_index(root / "new", root / "rebuilt");
+    Index rebuilt(root / "rebuilt");
+    rebuild_text_index(root / "new", root / "linked", true);
+    check(fs::equivalent(root / "new" / "documents.bin", root / "linked" / "documents.bin"), "migration hard links immutable data");
+    check(Index(root / "linked").length(1) == docs[1].size(), "linked migration lengths");
+    for (uint32_t d = 0; d < docs.size(); ++d) check(rebuilt.length(d) == docs[d].size(), "TF-recovered lengths");
+    check(search(old, *parse_query("a AND b"), 100, true).hits ==
+          search(rebuilt, *parse_query("a AND b"), 100, true).hits, "migration preserves L0");
+    fails([&] { rebuild_text_index(root / "new", root / "rebuilt"); }, "migration never overwrites");
+    Builder empty(root / "empty"); empty.finish();
+    check(l1::search(Index(root / "empty"), "a").hits.empty(), "empty text index");
+    fs::resize_file(root / "rebuilt" / "lengths.bin", 1);
+    fails([&] { Index bad(root / "rebuilt"); }, "corrupt lengths rejected");
+}
 } // namespace
 /// @brief Запускает C++ проверки во временном каталоге и возвращает код их успешности.
 int main() {
     try {
         Temporary temp;
+        test_text_search(temp.root / "text");
         test_codec();
         test_queries(temp.root / "queries");
         test_skips(temp.root / "skips");

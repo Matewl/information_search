@@ -27,6 +27,8 @@ class Iterator {
     uint32_t next() { return doc() == END ? END : advance(doc() + 1); }
     /// @brief Возвращает оценку числа совпадений для выбора порядка пересечения.
     virtual uint64_t cost() const = 0;
+    // Term iterators decode TF independently from positions.
+    virtual uint32_t frequency() { return uint32_t(spans().size()); }
     /// @brief Возвращает интервалы текущего документа; булевы AND/AND NOT возвращают пустой список.
     /// Ссылка принадлежит итератору; её содержимое может измениться после продвижения.
     virtual const std::vector<Span>& spans() = 0;
@@ -52,7 +54,7 @@ class Builder {
     uint64_t budget_, memory_ = 0, token_count_ = 0;
     uint32_t docs_ = 0, segment_start_ = 0;
     std::unordered_map<std::string, std::vector<Posting>> terms_;  // term - posting_list
-    std::ofstream docs_data_, docs_offsets_;
+    std::ofstream docs_data_, docs_offsets_, lengths_;
     struct SegmentInfo {
         std::string name;
         uint32_t first, count;
@@ -95,9 +97,12 @@ class Segment {
 };
 class Index {
     MappedFile docs_data_, docs_offsets_;
+    std::unique_ptr<MappedFile> lengths_;
 
   public:
     uint32_t documents = 0;
+    bool has_lengths() const { return bool(lengths_); }
+    uint32_t length(uint32_t doc) const;
     uint64_t token_count = 0;
     std::vector<std::unique_ptr<Segment>> segments;
     /// @brief Открывает готовый индекс, проверяя формат, токенизатор и диапазоны сегментов.
@@ -107,4 +112,6 @@ class Index {
 };
 /// @brief Создаёт итератор без документов, с нулевой стоимостью и пустыми координатами.
 Iter empty_iterator();
+// Copy an immutable v2/v3 index into a new v3 index, recovering lengths from TF.
+void rebuild_text_index(const fs::path& source, const fs::path& output, bool link_files = false);
 } // namespace l0

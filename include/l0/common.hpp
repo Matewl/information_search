@@ -22,6 +22,11 @@ inline void require(bool ok, const std::string& why) {
     if (!ok)
         throw std::runtime_error(why);
 }
+// Hot iterator paths use literal diagnostics. Do not allocate std::string on success.
+inline void require(bool ok, const char* why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
 /// @brief Дописывает 32-битное беззнаковое число в буфер в порядке little-endian.
 inline void put32(Bytes& b, uint32_t v) {
     for (int i = 0; i < 4; ++i)

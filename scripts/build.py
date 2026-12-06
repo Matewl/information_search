@@ -9,6 +9,9 @@ import sys
 import pyarrow
 
 ROOT = Path(__file__).resolve().parent.parent
+SNOWBALL = ROOT / "third_party/snowball"
+if not SNOWBALL.exists():
+    SNOWBALL = ROOT.parent / "third_party/snowball"
 parser = argparse.ArgumentParser()
 parser.add_argument("--sanitize", action="store_true")
 args = parser.parse_args()
@@ -22,7 +25,7 @@ lib = Path(pyarrow.get_library_dirs()[0])
 compiler = shlex.split(os.environ.get("CXX", "c++"))
 flags = ["-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-I" + str(ROOT / "include")]
 flags += ["-isystem", pyarrow.get_include()]
-flags += ["-I" + str(ROOT / "third_party/snowball")]
+flags += ["-I" + str(SNOWBALL)]
 flags += ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else ["-O3", "-DNDEBUG"]
 # macOS предоставляет системную ICU; на Linux флаги узнаём через pkg-config.
 if sys.platform == "darwin":
@@ -30,14 +33,14 @@ if sys.platform == "darwin":
 else:
     flags += shlex.split(subprocess.check_output(["pkg-config", "--cflags", "icu-uc"], text=True))
     icu = shlex.split(subprocess.check_output(["pkg-config", "--libs", "icu-uc"], text=True))
-core = ["common", "codec", "tokenizer", "index", "query", "ranking"]
+core = ["common", "codec", "tokenizer", "index", "query", "ranking", "text_search"]
 # Официальные сгенерированные C-исходники Snowball включены в проект и компилируются локально.
 stemmer_objects = []
 for name in ["runtime/api", "runtime/utilities", "src_c/stem_UTF_8_english"]:
     obj = out / (Path(name).name + ".o")
     cflags = [flag for flag in flags if flag not in {"-std=c++17", "-Wpedantic"}]
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) + ["-std=c99"] + cflags +
-                   ["-c", str(ROOT / "third_party/snowball" / (name + ".c")), "-o", str(obj)], check=True)
+                   ["-c", str(SNOWBALL / (name + ".c")), "-o", str(obj)], check=True)
     stemmer_objects.append(str(obj))
 # Общие модули компилируются один раз и затем используются в обоих бинарных файлах.
 for name in core + ["parquet", "main", "tests"]:

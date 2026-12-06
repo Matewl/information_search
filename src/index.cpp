@@ -86,7 +86,8 @@ Builder::Builder(const fs::path& root, uint64_t memory_bytes) : root_(root), bud
     fs::create_directories(root);
     docs_data_.open(root / "documents.bin", std::ios::binary);
     docs_offsets_.open(root / "documents.idx", std::ios::binary);
-    require(bool(docs_data_) && bool(docs_offsets_), "cannot create document store");
+    lengths_.open(root / "lengths.bin", std::ios::binary);
+    require(bool(docs_data_) && bool(docs_offsets_) && bool(lengths_), "cannot create document store");
 }
 /// @brief Присваивает следующий docID, записывает метаданные и накапливает posting lists.
 /// При достижении порога памяти выгрузка выполняется после обработки всего документа.
@@ -107,6 +108,7 @@ void Builder::add(const Document& d) {
     write(docs_data_, metadata);
     // Обработчик добавляет координату к posting текущего документа. DocID поступают
     // по возрастанию, поэтому posting lists не требуют дополнительной сортировки.
+    uint32_t length = 0;
     tokenize(d.text, [&](std::string_view term, uint32_t pos) {
         auto [it, inserted] = terms_.try_emplace(std::string(term));
         // Учитываем ёмкости векторов и приблизительные накладные расходы словаря,
@@ -124,7 +126,11 @@ void Builder::add(const Document& d) {
         positions.push_back(pos);
         memory_ += (positions.capacity() - old) * sizeof(uint32_t);
         ++token_count_;
+        ++length;
     });
+    Bytes encoded_length;
+    put32(encoded_length, length);
+    write(lengths_, encoded_length);
     ++docs_;
     if (memory_ >= budget_)
         flush();
@@ -257,9 +263,10 @@ void Builder::finish() {
     write(docs_offsets_, end);
     docs_data_.close();
     docs_offsets_.close();
-    require(bool(docs_data_) && bool(docs_offsets_), "document store close failed");
+    lengths_.close();
+    require(bool(docs_data_) && bool(docs_offsets_) && bool(lengths_), "document store close failed");
     std::ofstream manifest(root_ / "manifest.tmp");
-    manifest << "L0INDEX 2\n"
+    manifest << "L0INDEX 3\n"
              << tokenizer_version() << "\n"
              << "score-desc-stable-v1\n"
              << BLOCK << " " << docs_ << " " << token_count_ << " " << segments_.size() << "\n";
@@ -347,19 +354,31 @@ class TermIterator final : public Iterator {
                 "invalid document range");
         item_ = 0;
         positions_loaded_ = false;
+        freq_.clear();
         spans_.clear();
         if (stats_)
             ++stats_->blocks_decoded;
     }
     /// @brief Лениво распаковывает частоты и координаты текущего блока.
     /// Префиксные суммы частот задают диапазон позиций каждого документа.
+    void load_frequencies() {
+        if (!freq_.empty()) return;
+        auto c = segment_.postings.cursor(get64(blocks_ + uint64_t(block_) * 16 + 8));
+        auto n = c.u32(), db = c.u32(), fb = c.u32();
+        c.take(4);
+        c.take(db);
+        auto p = c.take(fb);
+        freq_ = p4::decode_stream({p, fb}, n);
+        for (auto f : freq_) require(f > 0, "invalid term frequency");
+    }
     void load_positions() {
         auto meta = blocks_ + uint64_t(block_) * 16;
         auto c = segment_.postings.cursor(get64(meta + 8));
-        auto n = c.u32(), db = c.u32(), fb = c.u32(), pb = c.u32();
+        c.u32();
+        auto db = c.u32(), fb = c.u32(), pb = c.u32();
         c.take(db);
-        auto fp = c.take(fb);
-        freq_ = p4::decode_stream({fp, fb}, n);
+        c.take(fb);
+        load_frequencies();
         // starts_[i] и starts_[i+1] ограничивают позиции i-го документа в общем потоке.
         starts_.assign(1, 0);
         for (uint32_t f : freq_) {
@@ -405,6 +424,11 @@ class TermIterator final : public Iterator {
     uint32_t doc() const override { return doc_; }
     /// @brief Возвращает точную document frequency терма внутри сегмента.
     uint64_t cost() const override { return df_; }
+    uint32_t frequency() override {
+        if (doc_ == END) return 0;
+        load_frequencies();
+        return freq_[item_];
+    }
     /// @brief Находит первый доступный docID >= target через skip lists и поиск в блоке.
     /// Не возвращается назад и не распаковывает пропущенные блоки.
     uint32_t advance(uint32_t target) override {
@@ -480,13 +504,20 @@ Index::Index(const fs::path& root)
     unsigned version, block;
     uint64_t nsegments;
     require(bool(in >> magic >> version), "missing/incomplete manifest");
-    require(magic == "L0INDEX" && version == 2,
+    require(magic == "L0INDEX" && (version == 2 || version == 3),
             "unsupported index format; rebuild index with stemming and score ranking");
     require(bool(in >> tokenizer >> ranking >> block >> documents >> token_count >> nsegments),
             "missing/incomplete manifest");
     require(block == BLOCK && ranking == "score-desc-stable-v1", "unsupported index configuration");
     require(tokenizer == tokenizer_version(), "index/query tokenizer versions differ");
     require(docs_offsets_.size() == (uint64_t(documents) + 1) * 8, "invalid document offset table");
+    if (version == 3) {
+        lengths_ = std::make_unique<MappedFile>(root / "lengths.bin");
+        require(lengths_->size() == uint64_t(documents) * 4, "invalid document lengths");
+        uint64_t sum = 0;
+        for (uint32_t d = 0; d < documents; ++d) sum += length(d);
+        require(sum == token_count, "document length sum mismatch");
+    }
     // Непрерывные непересекающиеся диапазоны позволяют выдавать сегменты по очереди.
     uint64_t expected = 0;
     for (uint64_t i = 0; i < nsegments; ++i) {
@@ -518,5 +549,55 @@ DocumentInfo Index::document(uint32_t doc) const {
     require(std::isfinite(d.score), "invalid stored score");
     require(c.left == 0, "invalid document metadata");
     return d;
+}
+uint32_t Index::length(uint32_t doc) const {
+    require(bool(lengths_), "text search requires v3 index; run rebuild-text");
+    require(doc < documents, "document ID out of range");
+    return get32(lengths_->at(uint64_t(doc) * 4, 4));
+}
+void rebuild_text_index(const fs::path& source, const fs::path& output, bool link_files) {
+    Index index(source);
+    require(!fs::exists(output), "output already exists; choose a new index directory");
+    fs::create_directories(output);
+    for (const auto& entry : fs::directory_iterator(source)) {
+        auto name = entry.path().filename().string();
+        if (entry.is_regular_file() && (name == "documents.bin" || name == "documents.idx" ||
+                                       name.rfind("segment-", 0) == 0)) {
+            if (link_files) fs::create_hard_link(entry.path(), output / entry.path().filename());
+            else fs::copy_file(entry.path(), output / entry.path().filename());
+        }
+    }
+    std::ofstream lengths(output / "lengths.bin", std::ios::binary);
+    uint64_t sum = 0;
+    // Memory is bounded by one segment, not the complete collection.
+    for (auto& segment : index.segments) {
+        std::vector<uint32_t> counts(segment->count, 0);
+        for (uint64_t t = 0; t < segment->vocabulary_size(); ++t) {
+            auto record = segment->terms.at(t * 40, 40);
+            auto data = segment->keys.at(get64(record), get32(record + 8));
+            std::string_view term(reinterpret_cast<const char*>(data), get32(record + 8));
+            auto it = segment->iterator(term, nullptr);
+            for (; it->doc() != END; it->next()) {
+                auto& count = counts[it->doc() - segment->first];
+                auto tf = it->frequency();
+                require(tf <= UINT32_MAX - count, "document length overflow");
+                count += tf;
+            }
+        }
+        Bytes bytes;
+        for (auto count : counts) { put32(bytes, count); sum += count; }
+        write(lengths, bytes);
+    }
+    require(sum == index.token_count, "recovered token count mismatch");
+    lengths.close();
+    require(bool(lengths), "length store close failed");
+    std::ifstream old(source / "manifest");
+    std::string header;
+    std::getline(old, header);
+    std::ofstream manifest(output / "manifest.tmp");
+    manifest << "L0INDEX 3\n" << old.rdbuf();
+    manifest.close();
+    require(bool(manifest), "manifest write failed");
+    fs::rename(output / "manifest.tmp", output / "manifest");
 }
 } // namespace l0
